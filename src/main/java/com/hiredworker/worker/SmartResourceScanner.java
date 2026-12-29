@@ -264,9 +264,11 @@ public class SmartResourceScanner {
         }
         cache.sort(Comparator.comparingDouble(pos -> {
             double dSq = pos.getSquaredDistance(workerPos);
+            int dy = Math.abs(pos.getY() - workerPos.getY());
+            // Strongly prefer targets on the same elevation so the worker doesn't stare up tall cliffs.
             double heightPenalty = task.isWood()
-                    ? Math.max(0, pos.getY() - scanOrigin.getY() - 2) * 36.0
-                    : 0.0;
+                    ? (dy > 4 ? dy * dy * 12.0 : dy * 12.0)
+                    : Math.max(0, dy - 6) * 20.0;
             return dSq + heightPenalty;
         }));
         return new ArrayList<>(cache.subList(0, Math.min(limit, cache.size())));

@@ -88,6 +88,9 @@ public class WorkerEntity extends PathAwareEntity {
     private int pathIndex = 0;
     private boolean pathIsPartial = false;
     private int pathCooldownTicks = 0;
+    private int consecutivePathFails = 0;
+    private double bestPartialDistSq = Double.MAX_VALUE;
+    private int partialStallCount = 0;
     @Nullable
     private BlockPos pathGoal = null;
 
@@ -246,6 +249,9 @@ public class WorkerEntity extends PathAwareEntity {
         pathIsPartial = false;
         pathGoal = null;
         pathCooldownTicks = 0;
+        consecutivePathFails = 0;
+        bestPartialDistSq = Double.MAX_VALUE;
+        partialStallCount = 0;
     }
 
     public void requestRecall() {
@@ -530,18 +536,47 @@ public class WorkerEntity extends PathAwareEntity {
             try {
                 SafeAStarPathfinder.PathResult result = pendingPath.getNow(SafeAStarPathfinder.PathResult.EMPTY);
                 if (!result.isEmpty()) {
+                    BlockPos endNode = result.nodes().get(result.nodes().size() - 1);
+                    double endDistSq = endNode.getSquaredDistance(goal);
+                    if (result.partial()) {
+                        if (endDistSq < bestPartialDistSq - 4.0) {
+                            bestPartialDistSq = endDistSq;
+                            partialStallCount = 0;
+                        } else {
+                            partialStallCount++;
+                        }
+                    } else {
+                        bestPartialDistSq = Double.MAX_VALUE;
+                        partialStallCount = 0;
+                    }
+
+                    if (result.partial() && partialStallCount >= 2 && !returningHome && currentTarget != null) {
+                        blacklistUnreachableTarget(currentTarget, "partial path stalled");
+                        pendingPath = null;
+                        return;
+                    }
+
                     currentPath = result.nodes();
                     pathIndex = 0;
                     pathIsPartial = result.partial();
                     pathGoal = goal.toImmutable();
+                    consecutivePathFails = 0;
                 } else {
                     currentPath = Collections.emptyList();
                     pathIsPartial = false;
-                    pathCooldownTicks = 25;
+                    consecutivePathFails++;
+                    pathCooldownTicks = 15;
+                    this.getNavigation().stop();
+                    if (!returningHome && currentTarget != null && consecutivePathFails >= 2) {
+                        blacklistUnreachableTarget(currentTarget, "A* returned no path");
+                        pendingPath = null;
+                        return;
+                    }
                 }
             } catch (Exception e) {
                 currentPath = Collections.emptyList();
-                pathCooldownTicks = 25;
+                consecutivePathFails++;
+                pathCooldownTicks = 20;
             }
             pendingPath = null;
         }
@@ -550,9 +585,15 @@ public class WorkerEntity extends PathAwareEntity {
         boolean needPath = currentPath.isEmpty() || pathIndex >= currentPath.size()
                 || pathGoal == null || !pathGoal.equals(goal);
         if (needPath && pendingPath == null && pathCooldownTicks <= 0) {
-            WorldSnapshot snapshot = WorldSnapshot.capture(world, this.getBlockPos(), goal, 16, 16);
-            pendingPath = SafeAStarPathfinder.findPathAsync(snapshot, this.getBlockPos(), goal, acceptRadius);
-            pathCooldownTicks = 12;
+            BlockPos startPos = this.getBlockPos();
+            // If captured mid-jump, snap start down to the ground block beneath feet.
+            if (!this.isOnGround() && world.getBlockState(startPos.down()).getCollisionShape(world, startPos.down()).isEmpty()
+                    && !world.getBlockState(startPos.down(2)).getCollisionShape(world, startPos.down(2)).isEmpty()) {
+                startPos = startPos.down();
+            }
+            WorldSnapshot snapshot = WorldSnapshot.capture(world, startPos, goal, 16, 16);
+            pendingPath = SafeAStarPathfinder.findPathAsync(snapshot, startPos, goal, acceptRadius);
+            pathCooldownTicks = 10;
         }
 
         if (!currentPath.isEmpty() && pathIndex < currentPath.size()) {
@@ -567,8 +608,10 @@ public class WorkerEntity extends PathAwareEntity {
             boolean feetBlocked = !feetState.getCollisionShape(world, step).isEmpty();
             boolean headBlocked = !headState.getCollisionShape(world, step.up()).isEmpty();
             if (feetBlocked || headBlocked) {
-                resetPathState();
-                pathCooldownTicks = 5;
+                this.getNavigation().stop();
+                currentPath = Collections.emptyList();
+                pathIndex = 0;
+                pathCooldownTicks = 6;
                 return;
             }
 
@@ -586,15 +629,16 @@ public class WorkerEntity extends PathAwareEntity {
             WorkerSafetyHelper.smoothLookAt(this, new Vec3d(stepCenter.x, this.getEyeY(), stepCenter.z), 16.0f, 10.0f);
             this.getMoveControl().moveTo(stepCenter.x, stepCenter.y, stepCenter.z, currentSpeed());
 
+            // Jump ONLY when the verified A* step actually goes up 1 block.
             if (step.getY() > this.getBlockY() && this.isOnGround()
                     && this.squaredDistanceTo(stepCenter.x, this.getY(), stepCenter.z) < 2.25) {
                 this.getJumpControl().setActive();
             }
-            if (this.horizontalCollision && this.isOnGround()) {
-                this.getJumpControl().setActive();
-            }
 
-            if (this.squaredDistanceTo(stepCenter.x, stepCenter.y, stepCenter.z) <= 0.85) {
+            double hdx = stepCenter.x - this.getX();
+            double hdz = stepCenter.z - this.getZ();
+            double hdy = Math.abs(stepCenter.y - this.getY());
+            if (hdx * hdx + hdz * hdz <= 0.72 && hdy <= 1.2) {
                 pathIndex++;
                 if (pathIndex >= currentPath.size() && pathIsPartial) {
                     // Partial Path Stitching: immediately compute next segment from here.
@@ -606,33 +650,40 @@ public class WorkerEntity extends PathAwareEntity {
             return;
         }
 
-        // Light fallback steering while the async snapshot A* finishes computing.
-        if (this.age % 20 == 0 || this.getNavigation().isIdle()) {
+        // Only allow gentle vanilla fallback when returning home (never ram walls chasing unreachable trees).
+        if (returningHome && (this.age % 20 == 0 || this.getNavigation().isIdle())) {
             this.getNavigation().startMovingTo(goal.getX() + 0.5, goal.getY(), goal.getZ() + 0.5, currentSpeed());
+        } else {
+            this.getNavigation().stop();
         }
-        if (this.horizontalCollision && this.isOnGround()) {
-            this.getJumpControl().setActive();
-        }
+    }
+
+    private void blacklistUnreachableTarget(BlockPos target, String reason) {
+        WorkerLog.log("UNREACHABLE target=" + target.toShortString() + " (" + reason + ")");
+        blacklistedTargets.put(target.toImmutable(), 1200);
+        scanner.invalidate(target);
+        currentTarget = null;
+        breakProgressTicks = 0;
+        stuckTicks = 0;
+        resetPathState();
     }
 
     private void checkStuck() {
         if (this.age % 20 == 0) {
-            if (this.getPos().squaredDistanceTo(lastCheckPos) < 0.09) {
+            // Measure HORIZONTAL movement only so jumping straight up/down in place never resets stuck detection!
+            double dx = this.getX() - lastCheckPos.x;
+            double dz = this.getZ() - lastCheckPos.z;
+            double horizDistSq = dx * dx + dz * dz;
+            if (horizDistSq < 0.16) {
                 stuckTicks += 20;
                 if (stuckTicks == 60) {
-                    // One recovery attempt: jump and repath before giving up.
-                    if (this.isOnGround()) {
-                        this.getJumpControl().setActive();
-                    }
                     this.getNavigation().stop();
+                    currentPath = Collections.emptyList();
+                    pathIndex = 0;
+                    pathCooldownTicks = 0;
                 }
-                if (stuckTicks >= 140 && currentTarget != null) {
-                    WorkerLog.log("STUCK giving up target=" + currentTarget.toShortString()
-                            + " pos=" + getBlockPos().toShortString());
-                    blacklistedTargets.put(currentTarget, 600);
-                    currentTarget = null;
-                    breakProgressTicks = 0;
-                    stuckTicks = 0;
+                if (stuckTicks >= 100 && currentTarget != null) {
+                    blacklistUnreachableTarget(currentTarget, "stuck horizontally pos=" + getBlockPos().toShortString());
                 }
             } else {
                 stuckTicks = 0;
