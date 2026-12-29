@@ -48,28 +48,64 @@ public class ChatOrders {
         }
 
         WorkerTask task = null;
+        // Specific wood types first
         if (text.contains("تنوب") || text.contains("سبروس") || text.contains("spruce")) {
             task = WorkerTask.SPRUCE_WOOD;
         } else if (text.contains("داكن") || text.contains("غامق") || text.contains("dark oak")) {
             task = WorkerTask.DARK_OAK_WOOD;
-        } else if (text.contains("بتولا") || text.contains("birch")) {
+        } else if (text.contains("بتولا") || text.contains("بيرتش") || text.contains("birch")) {
             task = WorkerTask.BIRCH_WOOD;
+        } else if (text.contains("ادغال") || text.contains("جنقل") || text.contains("jungle")) {
+            task = WorkerTask.JUNGLE_WOOD;
+        } else if (text.contains("اكاسيا") || text.contains("acacia")) {
+            task = WorkerTask.ACACIA_WOOD;
+        } else if (text.contains("كرز") || text.contains("شيري") || text.contains("cherry")) {
+            task = WorkerTask.CHERRY_WOOD;
+        } else if (text.contains("مانغروف") || text.contains("مانجروف") || text.contains("mangrove")) {
+            task = WorkerTask.MANGROVE_WOOD;
+        } else if (text.contains("قرمزي") || text.contains("كرمسون") || text.contains("crimson")) {
+            task = WorkerTask.CRIMSON_WOOD;
+        } else if (text.contains("مشوه") || text.contains("واربد") || text.contains("warped")) {
+            task = WorkerTask.WARPED_WOOD;
         } else if (text.contains("بلوط") || text.contains("oak")) {
             task = WorkerTask.OAK_WOOD;
-        } else if (text.contains("حديد") || text.contains("iron")) {
+        }
+        // Specific ore types
+        else if (text.contains("حديد") || text.contains("iron")) {
             task = WorkerTask.IRON_ORE;
+        } else if (text.contains("فحم") || text.contains("coal")) {
+            task = WorkerTask.COAL_ORE;
+        } else if (text.contains("نحاس") || text.contains("copper")) {
+            task = WorkerTask.COPPER_ORE;
+        } else if (text.contains("ذهب") || text.contains("gold")) {
+            task = WorkerTask.GOLD_ORE;
+        } else if (text.contains("الماس") || text.contains("دايموند") || text.contains("diamond")) {
+            task = WorkerTask.DIAMOND_ORE;
+        } else if (text.contains("زمرد") || text.contains("اميرالد") || text.contains("emerald")) {
+            task = WorkerTask.EMERALD_ORE;
+        } else if (text.contains("ريدستون") || text.contains("احمر") || text.contains("redstone")) {
+            task = WorkerTask.REDSTONE_ORE;
+        } else if (text.contains("لازورد") || text.contains("لابيس") || text.contains("lapis")) {
+            task = WorkerTask.LAPIS_ORE;
         }
 
         boolean gatherVerb = containsAny(text,
                 "اجمع", "جمع", "جيب", "هات", "ابغى", "ابغي", "ابي", "اريد",
-                "collect", "gather", "get me", "bring");
+                "collect", "gather", "get me", "bring", "mine", "chop");
+
+        // Generic wood/ore fallback via Minecraft & Common tags
+        if (task == null && gatherVerb) {
+            if (containsAny(text, "خشب", "شجر", "wood", "log", "logs", "tree")) {
+                task = WorkerTask.ANY_WOOD;
+            } else if (containsAny(text, "معدن", "معادن", "خام", "خامات", "ore", "ores")) {
+                task = WorkerTask.ANY_ORE;
+            }
+        }
+
         if (!gatherVerb && task == null) {
             return; // Ordinary chat, not an order.
         }
         if (task == null) {
-            if (text.contains("خشب") || text.contains("wood")) {
-                reply(owner, "أي خشب؟ بتولا، بلوط، تنوب، ولا بلوط داكن؟ مثال: جمع لي 20 خشب تنوب");
-            }
             return;
         }
 
