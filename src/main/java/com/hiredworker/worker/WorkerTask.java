@@ -128,16 +128,16 @@ public enum WorkerTask {
 
     public int getSearchRadius() {
         return switch (category) {
-            case WOOD -> 48;
-            case ORE -> 40;
+            case WOOD -> 96;
+            case ORE -> 96;
             case NONE -> 0;
         };
     }
 
     public int getVerticalRange() {
         return switch (category) {
-            case WOOD -> 16;
-            case ORE -> 24;
+            case WOOD -> 24;
+            case ORE -> 64;
             case NONE -> 0;
         };
     }
