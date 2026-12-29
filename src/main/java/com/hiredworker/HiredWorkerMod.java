@@ -22,7 +22,6 @@ public class HiredWorkerMod implements ModInitializer {
         ModSounds.register();
         ModItems.register();
         ModNetworking.registerCommon();
-        AutoUpdater.checkInBackground();
         LOGGER.info("Hired Worker mod initialized.");
     }
 }
