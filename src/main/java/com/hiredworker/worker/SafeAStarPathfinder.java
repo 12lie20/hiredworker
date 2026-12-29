@@ -123,6 +123,12 @@ public final class SafeAStarPathfinder {
                 if (snapshot.get(nx, ny, nz) == WorldSnapshot.WATER) {
                     moveCost += 1.5;
                 }
+                if (snapshot.get(nx, ny, nz) == WorldSnapshot.FOLIAGE) {
+                    moveCost += 2.0;
+                }
+                if (snapshot.get(nx, ny + 1, nz) == WorldSnapshot.FOLIAGE) {
+                    moveCost += 2.0;
+                }
 
                 double g = current.g + moveCost;
                 Node existing = allNodes.get(nKey);
@@ -174,6 +180,9 @@ public final class SafeAStarPathfinder {
     }
 
     private static List<BlockPos> reconstruct(Node end) {
+        if (end.parent == null) {
+            return Collections.emptyList();
+        }
         List<BlockPos> path = new ArrayList<>();
         Node curr = end;
         while (curr != null) {

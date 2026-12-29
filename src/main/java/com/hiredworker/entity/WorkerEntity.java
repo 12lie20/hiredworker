@@ -16,6 +16,7 @@ import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.block.LeavesBlock;
+import net.minecraft.block.SnowBlock;
 import net.minecraft.block.entity.BlockEntity;
 import net.minecraft.entity.mob.HostileEntity;
 import net.minecraft.entity.EntityType;
@@ -91,6 +92,9 @@ public class WorkerEntity extends PathAwareEntity {
     private int consecutivePathFails = 0;
     private double bestPartialDistSq = Double.MAX_VALUE;
     private int partialStallCount = 0;
+    private Vec3d stuckAnchorPos = Vec3d.ZERO;
+    private int stuckAnchorTicks = 0;
+    private int leafClearCooldownTicks = 0;
     @Nullable
     private BlockPos pathGoal = null;
 
@@ -350,6 +354,9 @@ public class WorkerEntity extends PathAwareEntity {
         if (dangerCooldownTicks > 0) {
             dangerCooldownTicks--;
         }
+        if (leafClearCooldownTicks > 0) {
+            leafClearCooldownTicks--;
+        }
 
         // Danger check: raise shield, eat if hurt, and flee back to station when threatened.
         if (this.age % 10 == 0) {
@@ -477,6 +484,8 @@ public class WorkerEntity extends PathAwareEntity {
                 }
             }
             stuckTicks = 0;
+            stuckAnchorTicks = 0;
+            stuckAnchorPos = this.getPos();
             lastCheckPos = this.getPos();
             if (currentTarget == null) {
                 if (this.getBlockPos().getSquaredDistance(homePos) > 16.0) {
@@ -488,14 +497,25 @@ public class WorkerEntity extends PathAwareEntity {
 
         Vec3d targetCenter = Vec3d.ofCenter(currentTarget);
         double distSq = this.squaredDistanceTo(targetCenter);
+        boolean canSee = hasLineOfSight(world, currentTarget);
+
+        // If close to a wood target and natural leaves block our view, clear them right away.
+        if (task.isWood() && !canSee && distSq <= 20.25 && leafClearCooldownTicks <= 0) {
+            if (clearObstructingFoliage(world, currentTarget)) {
+                leafClearCooldownTicks = 4;
+                canSee = hasLineOfSight(world, currentTarget);
+            }
+        }
 
         // Stand within 3.5-4.0 blocks reach with clear Raycast line of sight.
-        if (distSq <= 16.0 && hasLineOfSight(world, currentTarget)) {
+        if (distSq <= 16.0 && canSee) {
             this.getNavigation().stop();
             resetPathState();
             WorkerSafetyHelper.smoothLookAt(this, targetCenter, 18.0f, 12.0f);
             breakProgressTicks += boostTicks > 0 ? 2 : 1;
             stuckTicks = 0;
+            stuckAnchorTicks = 0;
+            stuckAnchorPos = this.getPos();
 
             if (breakProgressTicks % 6 == 1) {
                 this.swingHand(Hand.MAIN_HAND, true);
@@ -521,7 +541,9 @@ public class WorkerEntity extends PathAwareEntity {
                 }
             }
         } else {
-            followSafePath(world, currentTarget, 3.6);
+            // If already close but sight is blocked, tighten acceptRadius so A* moves around the obstacle.
+            double acceptRadius = (distSq <= 16.0 && !canSee) ? 1.6 : 3.6;
+            followSafePath(world, currentTarget, acceptRadius);
             checkStuck();
         }
     }
@@ -587,11 +609,11 @@ public class WorkerEntity extends PathAwareEntity {
         if (needPath && pendingPath == null && pathCooldownTicks <= 0) {
             BlockPos startPos = this.getBlockPos();
             // If captured mid-jump, snap start down to the ground block beneath feet.
-            if (!this.isOnGround() && world.getBlockState(startPos.down()).getCollisionShape(world, startPos.down()).isEmpty()
-                    && !world.getBlockState(startPos.down(2)).getCollisionShape(world, startPos.down(2)).isEmpty()) {
+            if (!this.isOnGround() && WorldSnapshot.isWalkThrough(world, startPos.down(), world.getBlockState(startPos.down()))
+                    && !WorldSnapshot.isWalkThrough(world, startPos.down(2), world.getBlockState(startPos.down(2)))) {
                 startPos = startPos.down();
             }
-            WorldSnapshot snapshot = WorldSnapshot.capture(world, startPos, goal, 16, 16);
+            WorldSnapshot snapshot = WorldSnapshot.capture(world, startPos, goal, 20, 18);
             pendingPath = SafeAStarPathfinder.findPathAsync(snapshot, startPos, goal, acceptRadius);
             pathCooldownTicks = 10;
         }
@@ -605,8 +627,19 @@ public class WorkerEntity extends PathAwareEntity {
             }
             BlockState feetState = world.getBlockState(step);
             BlockState headState = world.getBlockState(step.up());
-            boolean feetBlocked = !feetState.getCollisionShape(world, step).isEmpty();
-            boolean headBlocked = !headState.getCollisionShape(world, step.up()).isEmpty();
+
+            // Automatically clear natural leaves blocking our path into spruce/dense trees.
+            if (WorldSnapshot.isClearableFoliage(feetState)) {
+                clearFoliageBlock(world, step, feetState);
+                feetState = world.getBlockState(step);
+            }
+            if (WorldSnapshot.isClearableFoliage(headState)) {
+                clearFoliageBlock(world, step.up(), headState);
+                headState = world.getBlockState(step.up());
+            }
+
+            boolean feetBlocked = !WorldSnapshot.isWalkThrough(world, step, feetState);
+            boolean headBlocked = !WorldSnapshot.isWalkThrough(world, step.up(), headState);
             if (feetBlocked || headBlocked) {
                 this.getNavigation().stop();
                 currentPath = Collections.emptyList();
@@ -618,8 +651,9 @@ public class WorkerEntity extends PathAwareEntity {
             // If floor disappeared below step, sneak and place a tracked temporary bridge block.
             BlockPos belowStep = step.down();
             BlockState belowState = world.getBlockState(belowStep);
-            if (belowState.getCollisionShape(world, belowStep).isEmpty()
-                    && feetState.getFluidState().isEmpty()) {
+            if (WorldSnapshot.isWalkThrough(world, belowStep, belowState)
+                    && feetState.getFluidState().isEmpty()
+                    && belowState.getFluidState().isEmpty()) {
                 this.setSneaking(true);
                 sneakCooldownTicks = 20;
                 WorkerSafetyHelper.placeTempBridgeBlock(world, belowStep, tempPlacedBlocks, inventory);
@@ -665,31 +699,75 @@ public class WorkerEntity extends PathAwareEntity {
         currentTarget = null;
         breakProgressTicks = 0;
         stuckTicks = 0;
+        stuckAnchorTicks = 0;
+        stuckAnchorPos = this.getPos();
         resetPathState();
     }
 
     private void checkStuck() {
         if (this.age % 20 == 0) {
-            // Measure HORIZONTAL movement only so jumping straight up/down in place never resets stuck detection!
-            double dx = this.getX() - lastCheckPos.x;
-            double dz = this.getZ() - lastCheckPos.z;
-            double horizDistSq = dx * dx + dz * dz;
-            if (horizDistSq < 0.16) {
+            // Anchor-based horizontal progress check catches BOTH standing still AND spinning in tight circles.
+            double adx = this.getX() - stuckAnchorPos.x;
+            double adz = this.getZ() - stuckAnchorPos.z;
+            double anchorDistSq = adx * adx + adz * adz;
+            if (anchorDistSq >= 1.44) {
+                stuckAnchorPos = this.getPos();
+                stuckAnchorTicks = 0;
+                stuckTicks = 0;
+            } else {
+                stuckAnchorTicks += 20;
                 stuckTicks += 20;
-                if (stuckTicks == 60) {
+                if (stuckAnchorTicks == 60) {
                     this.getNavigation().stop();
                     currentPath = Collections.emptyList();
                     pathIndex = 0;
                     pathCooldownTicks = 0;
                 }
-                if (stuckTicks >= 100 && currentTarget != null) {
-                    blacklistUnreachableTarget(currentTarget, "stuck horizontally pos=" + getBlockPos().toShortString());
+                if (stuckAnchorTicks >= 100 && currentTarget != null) {
+                    blacklistUnreachableTarget(currentTarget, "no horizontal progress pos=" + getBlockPos().toShortString());
                 }
-            } else {
-                stuckTicks = 0;
             }
             lastCheckPos = this.getPos();
         }
+    }
+
+    private boolean clearObstructingFoliage(ServerWorld world, BlockPos targetPos) {
+        Vec3d eye = this.getEyePos();
+        Vec3d center = Vec3d.ofCenter(targetPos);
+        boolean clearedAny = false;
+        for (int i = 0; i < 3; i++) {
+            BlockHitResult hit = world.raycast(new RaycastContext(
+                    eye, center, RaycastContext.ShapeType.COLLIDER,
+                    RaycastContext.FluidHandling.NONE, this));
+            if (hit.getType() != HitResult.Type.BLOCK || hit.getBlockPos().equals(targetPos)) {
+                break;
+            }
+            BlockPos hitPos = hit.getBlockPos();
+            BlockState hitState = world.getBlockState(hitPos);
+            boolean thinSnow = hitState.isOf(Blocks.SNOW) && hitState.get(SnowBlock.LAYERS) <= 2;
+            if (WorldSnapshot.isClearableFoliage(hitState)) {
+                clearFoliageBlock(world, hitPos, hitState);
+                clearedAny = true;
+            } else if (thinSnow && world.getChunkManager().isChunkLoaded(hitPos.getX() >> 4, hitPos.getZ() >> 4)) {
+                world.breakBlock(hitPos, false, this);
+                clearedAny = true;
+            } else {
+                break;
+            }
+        }
+        return clearedAny;
+    }
+
+    private void clearFoliageBlock(ServerWorld world, BlockPos pos, BlockState state) {
+        if (!world.getChunkManager().isChunkLoaded(pos.getX() >> 4, pos.getZ() >> 4)) {
+            return;
+        }
+        if (!WorldSnapshot.isClearableFoliage(state)) {
+            return;
+        }
+        this.swingHand(Hand.MAIN_HAND, true);
+        world.playSound(null, pos, state.getSoundGroup().getBreakSound(), SoundCategory.BLOCKS, 0.7f, 1.0f);
+        world.breakBlock(pos, false, this);
     }
 
     private boolean harvestBlock(ServerWorld world, BlockPos pos) {
@@ -856,7 +934,8 @@ public class WorkerEntity extends PathAwareEntity {
         for (Map.Entry<BlockPos, Block> entry : replantSpots.entrySet()) {
             BlockPos spot = entry.getKey();
             Block sapling = entry.getValue();
-            if (!world.getBlockState(spot).isAir()) {
+            BlockState spotState = world.getBlockState(spot);
+            if (!spotState.isAir() && !spotState.isOf(Blocks.SNOW)) {
                 continue;
             }
             BlockState saplingState = sapling.getDefaultState();

@@ -2,10 +2,14 @@ package com.hiredworker.worker;
 
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
+import net.minecraft.block.LeavesBlock;
+import net.minecraft.block.SnowBlock;
 import net.minecraft.fluid.FluidState;
+import net.minecraft.registry.tag.BlockTags;
 import net.minecraft.registry.tag.FluidTags;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
 import net.minecraft.util.shape.VoxelShape;
 
 /**
@@ -19,6 +23,8 @@ public final class WorldSnapshot {
     public static final byte HAZARD = 2;
     public static final byte WATER = 3;
     public static final byte UNLOADED = 4;
+    /** Natural tree leaves that the worker can clear to reach a trunk. */
+    public static final byte FOLIAGE = 5;
 
     private final int originX;
     private final int originY;
@@ -104,14 +110,35 @@ public final class WorldSnapshot {
                 || state.isOf(Blocks.CAMPFIRE) || state.isOf(Blocks.SOUL_CAMPFIRE)) {
             return HAZARD;
         }
+        // Natural leaves (never player-placed) can be pushed/cleared to reach tree trunks.
+        if (isClearableFoliage(state)) {
+            return FOLIAGE;
+        }
+        if (isWalkThrough(world, pos, state)) {
+            return fluid.isIn(FluidTags.WATER) ? WATER : PASSABLE;
+        }
+        return SOLID;
+    }
+
+    /** True for natural leaves/nether caps (ignores player-placed persistent leaves). */
+    public static boolean isClearableFoliage(BlockState state) {
+        if (state.isIn(BlockTags.LEAVES)) {
+            return !state.contains(LeavesBlock.PERSISTENT) || !state.get(LeavesBlock.PERSISTENT);
+        }
+        return state.isOf(Blocks.NETHER_WART_BLOCK) || state.isOf(Blocks.WARPED_WART_BLOCK);
+    }
+
+    /** True if the worker can walk through this block (air, thin snow layers, carpets, flowers, etc.). */
+    public static boolean isWalkThrough(ServerWorld world, BlockPos pos, BlockState state) {
+        if (state.isOf(Blocks.SNOW)) {
+            return state.get(SnowBlock.LAYERS) <= 2;
+        }
         VoxelShape shape = state.getCollisionShape(world, pos);
-        if (!shape.isEmpty()) {
-            return SOLID;
+        if (shape.isEmpty()) {
+            return true;
         }
-        if (fluid.isIn(FluidTags.WATER)) {
-            return WATER;
-        }
-        return PASSABLE;
+        // Low shapes (thin snow, carpets, trapdoors, rails, etc.) do not block walking.
+        return shape.getMax(Direction.Axis.Y) <= 0.35;
     }
 
     private static int index(int dx, int dy, int dz, int sizeY, int sizeZ) {
@@ -137,7 +164,7 @@ public final class WorldSnapshot {
 
     public boolean isPassableBody(int x, int y, int z) {
         byte c = get(x, y, z);
-        return c == PASSABLE || c == WATER;
+        return c == PASSABLE || c == WATER || c == FOLIAGE;
     }
 
     /** True if a 2-block-tall worker can stand at (x, y, z) safely. */
@@ -153,9 +180,7 @@ public final class WorldSnapshot {
     }
 
     public boolean isSafeForStep(int x, int y, int z) {
-        byte feet = get(x, y, z);
-        byte head = get(x, y + 1, z);
-        return (feet == PASSABLE || feet == WATER) && (head == PASSABLE || head == WATER);
+        return isPassableBody(x, y, z) && isPassableBody(x, y + 1, z);
     }
 
     public boolean isHazard(int x, int y, int z) {
