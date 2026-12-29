@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "hiredworker",
+  "version": "${version}",
+  "name": "Hired Worker",
+  "description": "Hire an NPC worker with diamonds (1 diamond = 1 minute) to gather birch wood, oak wood, or iron ore and return items to the station.",
+  "authors": [
+    "Custom Build"
+  ],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.hiredworker.HiredWorkerMod"
+    ],
+    "client": [
+      "com.hiredworker.client.HiredWorkerClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.1",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}

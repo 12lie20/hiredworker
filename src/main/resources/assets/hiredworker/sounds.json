@@ -1,0 +1,11 @@
+{
+  "whip_crack": {
+    "category": "player",
+    "sounds": [
+      {
+        "name": "hiredworker:whip_crack",
+        "stream": false
+      }
+    ]
+  }
+}

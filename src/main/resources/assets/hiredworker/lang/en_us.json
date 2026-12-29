@@ -1,0 +1,7 @@
+{
+  "block.hiredworker.worker_station": "Worker Station",
+  "entity.hiredworker.worker": "Hired Worker",
+  "screen.hiredworker.worker_station": "Worker Station",
+  "item.hiredworker.whip": "Whip",
+  "subtitles.hiredworker.whip_crack": "Whip cracks"
+}

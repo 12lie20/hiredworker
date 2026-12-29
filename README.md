@@ -37,7 +37,7 @@ The mod writes a log to `logs/hiredworker.log`: hires, chat orders, targets, stu
 
 ## Building
 
-Source is in `hiredworker-source.zip` in this repository. Java 21, Fabric Loom. `./gradlew build` produces the jar in `build/libs`.
+Java 21 and Fabric Loom. Clone the repository and run `./gradlew build`; the jar lands in `build/libs`.
 
 ## License
 
