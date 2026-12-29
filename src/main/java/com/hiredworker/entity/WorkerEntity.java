@@ -5,13 +5,20 @@ import com.hiredworker.block.WorkerStationBlockEntity;
 import com.hiredworker.network.ModNetworking;
 import com.hiredworker.registry.ModItems;
 import com.hiredworker.registry.ModSounds;
+import com.hiredworker.worker.SafeAStarPathfinder;
+import com.hiredworker.worker.SmartResourceScanner;
+import com.hiredworker.worker.WorkerSafetyHelper;
 import com.hiredworker.worker.WorkerTags;
 import com.hiredworker.worker.WorkerTask;
+import com.hiredworker.worker.WorldSnapshot;
+import java.util.concurrent.CompletableFuture;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.block.LeavesBlock;
+import net.minecraft.block.SnowBlock;
 import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.entity.mob.HostileEntity;
 import net.minecraft.entity.EntityType;
 import net.minecraft.entity.EquipmentSlot;
 import net.minecraft.entity.attribute.DefaultAttributeContainer;
@@ -73,6 +80,29 @@ public class WorkerEntity extends PathAwareEntity {
 
     private final SimpleInventory inventory = new SimpleInventory(INVENTORY_SIZE);
     private final Map<BlockPos, Integer> blacklistedTargets = new HashMap<>();
+    private final SmartResourceScanner scanner = new SmartResourceScanner();
+    private final Map<BlockPos, Block> tempPlacedBlocks = new LinkedHashMap<>();
+
+    @Nullable
+    private CompletableFuture<SafeAStarPathfinder.PathResult> pendingPath = null;
+    private List<BlockPos> currentPath = Collections.emptyList();
+    private int pathIndex = 0;
+    private boolean pathIsPartial = false;
+    private int pathCooldownTicks = 0;
+    private int consecutivePathFails = 0;
+    private double bestPartialDistSq = Double.MAX_VALUE;
+    private int partialStallCount = 0;
+    private Vec3d stuckAnchorPos = Vec3d.ZERO;
+    private int stuckAnchorTicks = 0;
+    private int leafClearCooldownTicks = 0;
+    @Nullable
+    private BlockPos pathGoal = null;
+
+    private boolean fleeingDanger = false;
+    private boolean dangerNotified = false;
+    private int torchCooldownTicks = 0;
+    private int sneakCooldownTicks = 0;
+    private int dangerCooldownTicks = 0;
 
     @Nullable
     private UUID ownerUuid;
@@ -123,10 +153,14 @@ public class WorkerEntity extends PathAwareEntity {
         this.remainingTicks = durationTicks;
         this.returningHome = false;
         this.recallRequested = false;
+        this.fleeingDanger = false;
+        this.dangerNotified = false;
         this.currentTarget = null;
         this.targetCount = 0;
         this.collectedCount = 0;
         this.orderComplete = false;
+        this.scanner.reset();
+        resetPathState();
         this.equipStack(EquipmentSlot.MAINHAND, new ItemStack(task.getTool()));
         BY_OWNER.put(ownerUuid, this);
         WorkerLog.log("HIRE owner=" + ownerUuid + " home=" + homePos.toShortString()
@@ -157,6 +191,7 @@ public class WorkerEntity extends PathAwareEntity {
 
     @Override
     public void remove(RemovalReason reason) {
+        resetPathState();
         if (ownerUuid != null) {
             BY_OWNER.remove(ownerUuid, this);
         }
@@ -200,8 +235,27 @@ public class WorkerEntity extends PathAwareEntity {
         this.waitingToDeposit = false;
         this.stuckTicks = 0;
         this.blacklistedTargets.clear();
+        this.scanner.reset();
+        resetPathState();
+        this.fleeingDanger = false;
+        this.dangerNotified = false;
         this.equipStack(EquipmentSlot.MAINHAND, new ItemStack(newTask.getTool()));
         updateNameTag();
+    }
+
+    private void resetPathState() {
+        if (pendingPath != null) {
+            pendingPath.cancel(false);
+            pendingPath = null;
+        }
+        currentPath = Collections.emptyList();
+        pathIndex = 0;
+        pathIsPartial = false;
+        pathGoal = null;
+        pathCooldownTicks = 0;
+        consecutivePathFails = 0;
+        bestPartialDistSq = Double.MAX_VALUE;
+        partialStallCount = 0;
     }
 
     public void requestRecall() {
@@ -235,6 +289,25 @@ public class WorkerEntity extends PathAwareEntity {
                 player.sendMessage(Text.literal("[العامل] حاضر! بشتغل أسرع 30 ثانية."), false);
             }
             updateNameTag();
+            return false;
+        }
+        // Hostile mobs can trigger danger reactions, but clamp health so paid gear/items aren't lost unfairly.
+        if (!getWorld().isClient && source.getAttacker() instanceof HostileEntity && getWorld() instanceof ServerWorld) {
+            float effective = amount;
+            if (this.getOffHandStack().isOf(net.minecraft.item.Items.SHIELD) && this.isUsingItem()) {
+                effective *= 0.25f;
+            }
+            float newHealth = Math.max(4.0f, this.getHealth() - effective);
+            this.setHealth(newHealth);
+            WorkerSafetyHelper.tryEatFood(this, inventory);
+            if (newHealth <= this.getMaxHealth() * 0.55f) {
+                fleeingDanger = true;
+                returningHome = true;
+                currentTarget = null;
+                clearBreaking((ServerWorld) getWorld());
+                resetPathState();
+            }
+            return true;
         }
         return false;
     }
@@ -266,6 +339,69 @@ public class WorkerEntity extends PathAwareEntity {
         }
         if (boostTicks > 0) {
             boostTicks--;
+        }
+        if (pathCooldownTicks > 0) {
+            pathCooldownTicks--;
+        }
+        if (torchCooldownTicks > 0) {
+            torchCooldownTicks--;
+        }
+        if (sneakCooldownTicks > 0) {
+            sneakCooldownTicks--;
+        } else if (this.isSneaking()) {
+            this.setSneaking(false);
+        }
+        if (dangerCooldownTicks > 0) {
+            dangerCooldownTicks--;
+        }
+        if (leafClearCooldownTicks > 0) {
+            leafClearCooldownTicks--;
+        }
+
+        // Danger check: raise shield, eat if hurt, and flee back to station when threatened.
+        if (this.age % 10 == 0) {
+            boolean threat = WorkerSafetyHelper.hasNearbyThreat(serverWorld, this, 9.0);
+            if (threat) {
+                WorkerSafetyHelper.setShieldRaised(this, inventory, true);
+                WorkerSafetyHelper.tryEatFood(this, inventory);
+                if (this.getHealth() < this.getMaxHealth() * 0.65f || !returningHome) {
+                    if (!fleeingDanger && this.getBlockPos().getSquaredDistance(homePos) > 16.0) {
+                        fleeingDanger = true;
+                        dangerCooldownTicks = 120;
+                        returningHome = true;
+                        currentTarget = null;
+                        clearBreaking(serverWorld);
+                        resetPathState();
+                        if (!dangerNotified) {
+                            dangerNotified = true;
+                            notifyOwner(serverWorld, "[العامل] في خطر قريب، برفع الدرع وأرجع للمحطة.");
+                        }
+                    }
+                }
+            } else {
+                WorkerSafetyHelper.setShieldRaised(this, inventory, false);
+                if (this.getHealth() < this.getMaxHealth() - 2.0f) {
+                    WorkerSafetyHelper.tryEatFood(this, inventory);
+                }
+                if (fleeingDanger && dangerCooldownTicks <= 0) {
+                    fleeingDanger = false;
+                    dangerNotified = false;
+                }
+            }
+        }
+
+        // Pick up any dropped items right around the worker.
+        if (this.age % 20 == 0 && !isInventoryFull()) {
+            WorkerSafetyHelper.collectNearbyDrops(serverWorld, this.getBlockPos(), 3.5, inventory);
+        }
+
+        // Place torches underground when dark.
+        if (torchCooldownTicks <= 0 && task.isOre() && !returningHome) {
+            if (WorkerSafetyHelper.placeTorchIfDark(serverWorld, this.getBlockPos(), inventory)) {
+                torchCooldownTicks = 100;
+            } else {
+                torchCooldownTicks = 30;
+            }
         }
 
         if (remainingTicks <= 0 || recallRequested) {
@@ -304,19 +440,26 @@ public class WorkerEntity extends PathAwareEntity {
     private void tickGather(ServerWorld world) {
         if (task == WorkerTask.NONE) {
             // Hired but no chat order yet: wait by the station.
-            if (this.getBlockPos().getSquaredDistance(homePos) > 9.0
-                    && (this.age % 20 == 0 || this.getNavigation().isIdle())) {
-                this.getNavigation().startMovingTo(homePos.getX() + 0.5, homePos.getY() + 1.0, homePos.getZ() + 0.5, currentSpeed());
+            if (this.getBlockPos().getSquaredDistance(homePos) > 9.0) {
+                followSafePath(world, homePos.up(), 2.5);
+            } else {
+                resetPathState();
             }
             return;
         }
         if (isInventoryFull()) {
             returningHome = true;
             currentTarget = null;
+            resetPathState();
             return;
         }
 
-        if (currentTarget == null || !task.matches(world.getBlockState(currentTarget))) {
+        // Advance tick-budgeted chunk scan every tick (never force-loads chunks).
+        scanner.tickScan(world, blacklistedTargets);
+
+        if (currentTarget == null || blacklistedTargets.containsKey(currentTarget)
+                || !task.matches(world.getBlockState(currentTarget))
+                || WorkerSafetyHelper.isDirectlyUnderFeet(this, currentTarget)) {
             currentTarget = null;
             breakProgressTicks = 0;
             if (searchCooldownTicks > 0) {
@@ -324,26 +467,29 @@ public class WorkerEntity extends PathAwareEntity {
                 return;
             }
             currentTarget = findNearestTarget(world);
-            searchCooldownTicks = currentTarget != null ? 10 : 60;
+            searchCooldownTicks = currentTarget != null ? 10 : (scanner.isScanning() ? 10 : 50);
             if (currentTarget != null) {
                 noTargetNotified = false;
+                resetPathState();
                 WorkerLog.log("TARGET " + currentTarget.toShortString() + " task=" + task
+                        + " cached=" + scanner.getCachedCount()
                         + " dist=" + String.format("%.1f", Math.sqrt(this.squaredDistanceTo(Vec3d.ofCenter(currentTarget)))));
-            } else {
+            } else if (!scanner.isScanning()) {
                 WorkerLog.log("NO_TARGET task=" + task + " radius=" + task.getSearchRadius()
                         + " home=" + homePos.toShortString());
                 if (!noTargetNotified) {
                     noTargetNotified = true;
                     notifyOwner(world, "[العامل] دورت حول المحطة وما لقيت " + task.getArabicName()
-                            + ". قرّب المحطة منه أو غيّر الأمر، مثال: جمع لي 20 خشب تنوب");
+                            + ". قرّب المحطة منه أو غيّر الأمر.");
                 }
             }
             stuckTicks = 0;
+            stuckAnchorTicks = 0;
+            stuckAnchorPos = this.getPos();
             lastCheckPos = this.getPos();
             if (currentTarget == null) {
-                // Idle near station if nothing found
                 if (this.getBlockPos().getSquaredDistance(homePos) > 16.0) {
-                    this.getNavigation().startMovingTo(homePos.getX() + 0.5, homePos.getY() + 1.0, homePos.getZ() + 0.5, currentSpeed());
+                    followSafePath(world, homePos.up(), 3.0);
                 }
                 return;
             }
@@ -351,18 +497,25 @@ public class WorkerEntity extends PathAwareEntity {
 
         Vec3d targetCenter = Vec3d.ofCenter(currentTarget);
         double distSq = this.squaredDistanceTo(targetCenter);
+        boolean canSee = hasLineOfSight(world, currentTarget);
 
-        if (distSq <= 16.0 && hasLineOfSight(world, currentTarget)) {
+        // If close to a wood target and natural leaves block our view, clear them right away.
+        if (task.isWood() && !canSee && distSq <= 20.25 && leafClearCooldownTicks <= 0) {
+            if (clearObstructingFoliage(world, currentTarget)) {
+                leafClearCooldownTicks = 4;
+                canSee = hasLineOfSight(world, currentTarget);
+            }
+        }
+
+        // Stand within 3.5-4.0 blocks reach with clear Raycast line of sight.
+        if (distSq <= 16.0 && canSee) {
             this.getNavigation().stop();
-            this.getLookControl().lookAt(targetCenter.x, targetCenter.y, targetCenter.z);
-            double dx = targetCenter.x - this.getX();
-            double dz = targetCenter.z - this.getZ();
-            float yaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
-            this.setYaw(yaw);
-            this.setBodyYaw(yaw);
-            this.setHeadYaw(yaw);
+            resetPathState();
+            WorkerSafetyHelper.smoothLookAt(this, targetCenter, 18.0f, 12.0f);
             breakProgressTicks += boostTicks > 0 ? 2 : 1;
             stuckTicks = 0;
+            stuckAnchorTicks = 0;
+            stuckAnchorPos = this.getPos();
 
             if (breakProgressTicks % 6 == 1) {
                 this.swingHand(Hand.MAIN_HAND, true);
@@ -374,60 +527,247 @@ public class WorkerEntity extends PathAwareEntity {
             if (breakProgressTicks >= task.getBreakTicks()) {
                 boolean harvested = harvestBlock(world, currentTarget);
                 clearBreaking(world);
+                scanner.invalidate(currentTarget);
                 currentTarget = null;
                 breakProgressTicks = 0;
                 stuckTicks = 0;
                 if (!harvested) {
-                    // No room for the drops: head back and deposit first
-                    // instead of breaking the block and dropping loot.
                     returningHome = true;
                 } else if (targetCount > 0 && collectedCount >= targetCount) {
                     orderComplete = true;
                     returningHome = true;
-                    notifyOwner(world, "خلصت يا محمد، جمعت " + collectedCount + " " + task.getArabicName()
+                    notifyOwner(world, "خلصت، جمعت " + collectedCount + " " + task.getArabicName()
                             + " وراجع للمحطة أفرّغها.");
                 }
             }
         } else {
-            if (this.age % 20 == 0 || this.getNavigation().isIdle()) {
-                net.minecraft.entity.ai.pathing.Path path = this.getNavigation().findPathTo(currentTarget, 2);
-                if (path != null) {
-                    this.getNavigation().startMovingAlong(path, currentSpeed());
-                } else {
-                    this.getNavigation().startMovingTo(targetCenter.x, targetCenter.y, targetCenter.z, currentSpeed());
-                }
-            }
-            if (this.horizontalCollision && this.isOnGround()) {
-                this.getJumpControl().setActive();
-            }
+            // If already close but sight is blocked, tighten acceptRadius so A* moves around the obstacle.
+            double acceptRadius = (distSq <= 16.0 && !canSee) ? 1.6 : 3.6;
+            followSafePath(world, currentTarget, acceptRadius);
             checkStuck();
         }
     }
 
+    /**
+     * Thread-isolated A* navigation with Partial Path Stitching and
+     * Main-Thread block re-verification before executing each step.
+     */
+    private void followSafePath(ServerWorld world, BlockPos goal, double acceptRadius) {
+        // Consume finished background A* computation on the Main Thread.
+        if (pendingPath != null && pendingPath.isDone()) {
+            try {
+                SafeAStarPathfinder.PathResult result = pendingPath.getNow(SafeAStarPathfinder.PathResult.EMPTY);
+                if (!result.isEmpty()) {
+                    BlockPos endNode = result.nodes().get(result.nodes().size() - 1);
+                    double endDistSq = endNode.getSquaredDistance(goal);
+                    if (result.partial()) {
+                        if (endDistSq < bestPartialDistSq - 4.0) {
+                            bestPartialDistSq = endDistSq;
+                            partialStallCount = 0;
+                        } else {
+                            partialStallCount++;
+                        }
+                    } else {
+                        bestPartialDistSq = Double.MAX_VALUE;
+                        partialStallCount = 0;
+                    }
+
+                    if (result.partial() && partialStallCount >= 2 && !returningHome && currentTarget != null) {
+                        blacklistUnreachableTarget(currentTarget, "partial path stalled");
+                        pendingPath = null;
+                        return;
+                    }
+
+                    currentPath = result.nodes();
+                    pathIndex = 0;
+                    pathIsPartial = result.partial();
+                    pathGoal = goal.toImmutable();
+                    consecutivePathFails = 0;
+                } else {
+                    currentPath = Collections.emptyList();
+                    pathIsPartial = false;
+                    consecutivePathFails++;
+                    pathCooldownTicks = 15;
+                    this.getNavigation().stop();
+                    if (!returningHome && currentTarget != null && consecutivePathFails >= 2) {
+                        blacklistUnreachableTarget(currentTarget, "A* returned no path");
+                        pendingPath = null;
+                        return;
+                    }
+                }
+            } catch (Exception e) {
+                currentPath = Collections.emptyList();
+                consecutivePathFails++;
+                pathCooldownTicks = 20;
+            }
+            pendingPath = null;
+        }
+
+        // Launch a new async A* request using an immutable Main-Thread snapshot.
+        boolean needPath = currentPath.isEmpty() || pathIndex >= currentPath.size()
+                || pathGoal == null || !pathGoal.equals(goal);
+        if (needPath && pendingPath == null && pathCooldownTicks <= 0) {
+            BlockPos startPos = this.getBlockPos();
+            // If captured mid-jump, snap start down to the ground block beneath feet.
+            if (!this.isOnGround() && WorldSnapshot.isWalkThrough(world, startPos.down(), world.getBlockState(startPos.down()))
+                    && !WorldSnapshot.isWalkThrough(world, startPos.down(2), world.getBlockState(startPos.down(2)))) {
+                startPos = startPos.down();
+            }
+            WorldSnapshot snapshot = WorldSnapshot.capture(world, startPos, goal, 20, 18);
+            pendingPath = SafeAStarPathfinder.findPathAsync(snapshot, startPos, goal, acceptRadius);
+            pathCooldownTicks = 10;
+        }
+
+        if (!currentPath.isEmpty() && pathIndex < currentPath.size()) {
+            BlockPos step = currentPath.get(pathIndex);
+            // Re-verify actual world collision state on the Main Thread before stepping!
+            if (!world.getChunkManager().isChunkLoaded(step.getX() >> 4, step.getZ() >> 4)) {
+                resetPathState();
+                return;
+            }
+            BlockState feetState = world.getBlockState(step);
+            BlockState headState = world.getBlockState(step.up());
+
+            // Automatically clear natural leaves blocking our path into spruce/dense trees.
+            if (WorldSnapshot.isClearableFoliage(feetState)) {
+                clearFoliageBlock(world, step, feetState);
+                feetState = world.getBlockState(step);
+            }
+            if (WorldSnapshot.isClearableFoliage(headState)) {
+                clearFoliageBlock(world, step.up(), headState);
+                headState = world.getBlockState(step.up());
+            }
+
+            boolean feetBlocked = !WorldSnapshot.isWalkThrough(world, step, feetState);
+            boolean headBlocked = !WorldSnapshot.isWalkThrough(world, step.up(), headState);
+            if (feetBlocked || headBlocked) {
+                this.getNavigation().stop();
+                currentPath = Collections.emptyList();
+                pathIndex = 0;
+                pathCooldownTicks = 6;
+                return;
+            }
+
+            // If floor disappeared below step, sneak and place a tracked temporary bridge block.
+            BlockPos belowStep = step.down();
+            BlockState belowState = world.getBlockState(belowStep);
+            if (WorldSnapshot.isWalkThrough(world, belowStep, belowState)
+                    && feetState.getFluidState().isEmpty()
+                    && belowState.getFluidState().isEmpty()) {
+                this.setSneaking(true);
+                sneakCooldownTicks = 20;
+                WorkerSafetyHelper.placeTempBridgeBlock(world, belowStep, tempPlacedBlocks, inventory);
+            }
+
+            Vec3d stepCenter = new Vec3d(step.getX() + 0.5, step.getY(), step.getZ() + 0.5);
+            WorkerSafetyHelper.smoothLookAt(this, new Vec3d(stepCenter.x, this.getEyeY(), stepCenter.z), 16.0f, 10.0f);
+            this.getMoveControl().moveTo(stepCenter.x, stepCenter.y, stepCenter.z, currentSpeed());
+
+            // Jump ONLY when the verified A* step actually goes up 1 block.
+            if (step.getY() > this.getBlockY() && this.isOnGround()
+                    && this.squaredDistanceTo(stepCenter.x, this.getY(), stepCenter.z) < 2.25) {
+                this.getJumpControl().setActive();
+            }
+
+            double hdx = stepCenter.x - this.getX();
+            double hdz = stepCenter.z - this.getZ();
+            double hdy = Math.abs(stepCenter.y - this.getY());
+            if (hdx * hdx + hdz * hdz <= 0.72 && hdy <= 1.2) {
+                pathIndex++;
+                if (pathIndex >= currentPath.size() && pathIsPartial) {
+                    // Partial Path Stitching: immediately compute next segment from here.
+                    currentPath = Collections.emptyList();
+                    pathIsPartial = false;
+                    pathCooldownTicks = 0;
+                }
+            }
+            return;
+        }
+
+        // Only allow gentle vanilla fallback when returning home (never ram walls chasing unreachable trees).
+        if (returningHome && (this.age % 20 == 0 || this.getNavigation().isIdle())) {
+            this.getNavigation().startMovingTo(goal.getX() + 0.5, goal.getY(), goal.getZ() + 0.5, currentSpeed());
+        } else {
+            this.getNavigation().stop();
+        }
+    }
+
+    private void blacklistUnreachableTarget(BlockPos target, String reason) {
+        WorkerLog.log("UNREACHABLE target=" + target.toShortString() + " (" + reason + ")");
+        blacklistedTargets.put(target.toImmutable(), 1200);
+        scanner.invalidate(target);
+        currentTarget = null;
+        breakProgressTicks = 0;
+        stuckTicks = 0;
+        stuckAnchorTicks = 0;
+        stuckAnchorPos = this.getPos();
+        resetPathState();
+    }
+
     private void checkStuck() {
         if (this.age % 20 == 0) {
-            if (this.getPos().squaredDistanceTo(lastCheckPos) < 0.09) {
-                stuckTicks += 20;
-                if (stuckTicks == 60) {
-                    // One recovery attempt: jump and repath before giving up.
-                    if (this.isOnGround()) {
-                        this.getJumpControl().setActive();
-                    }
-                    this.getNavigation().stop();
-                }
-                if (stuckTicks >= 140 && currentTarget != null) {
-                    WorkerLog.log("STUCK giving up target=" + currentTarget.toShortString()
-                            + " pos=" + getBlockPos().toShortString());
-                    blacklistedTargets.put(currentTarget, 600);
-                    currentTarget = null;
-                    breakProgressTicks = 0;
-                    stuckTicks = 0;
-                }
-            } else {
+            // Anchor-based horizontal progress check catches BOTH standing still AND spinning in tight circles.
+            double adx = this.getX() - stuckAnchorPos.x;
+            double adz = this.getZ() - stuckAnchorPos.z;
+            double anchorDistSq = adx * adx + adz * adz;
+            if (anchorDistSq >= 1.44) {
+                stuckAnchorPos = this.getPos();
+                stuckAnchorTicks = 0;
                 stuckTicks = 0;
+            } else {
+                stuckAnchorTicks += 20;
+                stuckTicks += 20;
+                if (stuckAnchorTicks == 60) {
+                    this.getNavigation().stop();
+                    currentPath = Collections.emptyList();
+                    pathIndex = 0;
+                    pathCooldownTicks = 0;
+                }
+                if (stuckAnchorTicks >= 100 && currentTarget != null) {
+                    blacklistUnreachableTarget(currentTarget, "no horizontal progress pos=" + getBlockPos().toShortString());
+                }
             }
             lastCheckPos = this.getPos();
         }
+    }
+
+    private boolean clearObstructingFoliage(ServerWorld world, BlockPos targetPos) {
+        Vec3d eye = this.getEyePos();
+        Vec3d center = Vec3d.ofCenter(targetPos);
+        boolean clearedAny = false;
+        for (int i = 0; i < 3; i++) {
+            BlockHitResult hit = world.raycast(new RaycastContext(
+                    eye, center, RaycastContext.ShapeType.COLLIDER,
+                    RaycastContext.FluidHandling.NONE, this));
+            if (hit.getType() != HitResult.Type.BLOCK || hit.getBlockPos().equals(targetPos)) {
+                break;
+            }
+            BlockPos hitPos = hit.getBlockPos();
+            BlockState hitState = world.getBlockState(hitPos);
+            boolean thinSnow = hitState.isOf(Blocks.SNOW) && hitState.get(SnowBlock.LAYERS) <= 2;
+            if (WorldSnapshot.isClearableFoliage(hitState)) {
+                clearFoliageBlock(world, hitPos, hitState);
+                clearedAny = true;
+            } else if (thinSnow && world.getChunkManager().isChunkLoaded(hitPos.getX() >> 4, hitPos.getZ() >> 4)) {
+                world.breakBlock(hitPos, false, this);
+                clearedAny = true;
+            } else {
+                break;
+            }
+        }
+        return clearedAny;
+    }
+
+    private void clearFoliageBlock(ServerWorld world, BlockPos pos, BlockState state) {
+        if (!world.getChunkManager().isChunkLoaded(pos.getX() >> 4, pos.getZ() >> 4)) {
+            return;
+        }
+        if (!WorldSnapshot.isClearableFoliage(state)) {
+            return;
+        }
+        this.swingHand(Hand.MAIN_HAND, true);
+        world.playSound(null, pos, state.getSoundGroup().getBreakSound(), SoundCategory.BLOCKS, 0.7f, 1.0f);
+        world.breakBlock(pos, false, this);
     }
 
     private boolean harvestBlock(ServerWorld world, BlockPos pos) {
@@ -445,6 +785,23 @@ public class WorkerEntity extends PathAwareEntity {
     }
 
     private boolean breakAndCollect(ServerWorld world, BlockPos pos, BlockState state) {
+        // Safety rule 1: never dig directly under the worker's own feet.
+        if (WorkerSafetyHelper.isDirectlyUnderFeet(this, pos)) {
+            WorkerLog.log("SAFETY_SKIP under feet " + pos.toShortString());
+            blacklistedTargets.put(pos.toImmutable(), 400);
+            return true;
+        }
+        // Safety rule 2: avoid dropping gravel/sand onto the worker.
+        if (task.isOre() && WorkerSafetyHelper.hasFallingBlockAbove(world, pos)) {
+            WorkerLog.log("SAFETY_SKIP falling block above " + pos.toShortString());
+            blacklistedTargets.put(pos.toImmutable(), 600);
+            return true;
+        }
+        // Safety rule 3: seal adjacent lava/water with cobblestone before breaking.
+        if (!WorkerSafetyHelper.sealAdjacentLiquids(world, pos, inventory)) {
+            return true;
+        }
+
         ItemStack tool = new ItemStack(task.getTool());
         List<ItemStack> drops = Block.getDroppedStacks(state, world, pos, world.getBlockEntity(pos), this, tool);
         if (!canFitAll(drops)) {
@@ -460,6 +817,8 @@ public class WorkerEntity extends PathAwareEntity {
                 + " collected=" + collectedCount + "/" + targetCount);
         world.playSound(null, pos, state.getSoundGroup().getBreakSound(), SoundCategory.BLOCKS, 1.0f, 1.0f);
         world.breakBlock(pos, false, this);
+        // Sweep up any loose dropped items around the break location.
+        WorkerSafetyHelper.collectNearbyDrops(world, pos, 5.0, inventory);
         return true;
     }
 
@@ -575,7 +934,8 @@ public class WorkerEntity extends PathAwareEntity {
         for (Map.Entry<BlockPos, Block> entry : replantSpots.entrySet()) {
             BlockPos spot = entry.getKey();
             Block sapling = entry.getValue();
-            if (!world.getBlockState(spot).isAir()) {
+            BlockState spotState = world.getBlockState(spot);
+            if (!spotState.isAir() && !spotState.isOf(Blocks.SNOW)) {
                 continue;
             }
             BlockState saplingState = sapling.getDefaultState();
@@ -724,11 +1084,17 @@ public class WorkerEntity extends PathAwareEntity {
     }
 
     private void tickReturnHome(ServerWorld world) {
+        // Gradually clean up temporary scaffold/bridge blocks placed by the worker.
+        if (!tempPlacedBlocks.isEmpty() && this.age % 10 == 0) {
+            cleanupTempBlocks(world, 3);
+        }
         double distSq = this.squaredDistanceTo(homePos.getX() + 0.5, homePos.getY() + 0.5, homePos.getZ() + 0.5);
         if (distSq <= 9.0 || stuckTicks >= 200) {
+            cleanupTempBlocks(world, tempPlacedBlocks.size());
             if (distSq > 9.0) {
                 this.refreshPositionAndAngles(homePos.getX() + 0.5, homePos.getY() + 1.0, homePos.getZ() + 0.5, this.getYaw(), 0.0f);
             }
+            resetPathState();
             if (!depositIntoStation(world)) {
                 // Station full or missing: keep the items in the worker's
                 // inventory and wait here instead of dropping them.
@@ -759,6 +1125,10 @@ public class WorkerEntity extends PathAwareEntity {
                 }
                 notifyOwner(world, "فرّغت الأغراض بالمحطة ووقفت العداد مؤقتاً. اكتب لي بالشات وش أجمع لك بعدها، مثال: جمع لي 20 خشب أو 10 حديد");
                 updateNameTag();
+            } else if (fleeingDanger) {
+                // Stay safely at the station until the threat passes.
+                this.getNavigation().stop();
+                updateNameTag();
             } else {
                 returningHome = false;
                 stuckTicks = 0;
@@ -767,9 +1137,7 @@ public class WorkerEntity extends PathAwareEntity {
             return;
         }
 
-        if (this.age % 10 == 0 || this.getNavigation().isIdle()) {
-            this.getNavigation().startMovingTo(homePos.getX() + 0.5, homePos.getY() + 1.0, homePos.getZ() + 0.5, currentSpeed());
-        }
+        followSafePath(world, homePos.up(), 2.5);
         if (this.age % 20 == 0) {
             if (this.getPos().squaredDistanceTo(lastCheckPos) < 0.25) {
                 stuckTicks += 20;
@@ -777,6 +1145,21 @@ public class WorkerEntity extends PathAwareEntity {
                 stuckTicks = 0;
             }
             lastCheckPos = this.getPos();
+        }
+    }
+
+    private void cleanupTempBlocks(ServerWorld world, int maxRemove) {
+        if (tempPlacedBlocks.isEmpty() || maxRemove <= 0) {
+            return;
+        }
+        int removed = 0;
+        Iterator<Map.Entry<BlockPos, Block>> it = tempPlacedBlocks.entrySet().iterator();
+        while (it.hasNext() && removed < maxRemove) {
+            Map.Entry<BlockPos, Block> entry = it.next();
+            if (WorkerSafetyHelper.removeTempBlock(world, entry.getKey(), entry.getValue())) {
+                removed++;
+            }
+            it.remove();
         }
     }
 
@@ -820,47 +1203,31 @@ public class WorkerEntity extends PathAwareEntity {
 
     @Nullable
     private BlockPos findNearestTarget(ServerWorld world) {
-        int radius = task.getSearchRadius();
-        int vRange = task.getVerticalRange();
-        BlockPos origin = homePos;
-        BlockPos.Mutable mutable = new BlockPos.Mutable();
-        // Score = distance, with a penalty for targets high above the
-        // station so the worker takes the low trunk first, not the canopy.
-        List<Map.Entry<BlockPos, Double>> candidates = new ArrayList<>();
-
-        for (int dx = -radius; dx <= radius; dx++) {
-            for (int dz = -radius; dz <= radius; dz++) {
-                if (!world.isChunkLoaded((origin.getX() + dx) >> 4, (origin.getZ() + dz) >> 4)) {
-                    continue;
-                }
-                for (int dy = -vRange; dy <= vRange; dy++) {
-                    mutable.set(origin.getX() + dx, origin.getY() + dy, origin.getZ() + dz);
-                    if (blacklistedTargets.containsKey(mutable)) {
-                        continue;
-                    }
-                    if (!task.matches(world.getBlockState(mutable))) {
-                        continue;
-                    }
-                    if (!hasExposedFace(world, mutable)) {
-                        continue;
-                    }
-                    double dSq = this.squaredDistanceTo(mutable.getX() + 0.5, mutable.getY() + 0.5, mutable.getZ() + 0.5);
-                    double heightPenalty = Math.max(0, mutable.getY() - origin.getY() - 2) * 36.0;
-                    candidates.add(Map.entry(mutable.toImmutable(), dSq + heightPenalty));
-                }
+        List<BlockPos> candidates = scanner.getBestCandidates(world, this.getBlockPos(), task, blacklistedTargets, 24);
+        if (candidates.isEmpty()) {
+            if (!scanner.isScanning()) {
+                scanner.beginScan(homePos, task);
+                // Advance first slice immediately so nearby targets are found on the same tick.
+                scanner.tickScan(world, blacklistedTargets);
+                candidates = scanner.getBestCandidates(world, this.getBlockPos(), task, blacklistedTargets, 24);
             }
         }
         if (candidates.isEmpty()) {
             return null;
         }
-        candidates.sort(Map.Entry.comparingByValue());
-        // Prefer the best candidate that is a natural tree (for wood) and reachable.
         BlockPos fallback = null;
-        int checks = Math.min(24, candidates.size());
-        for (int i = 0; i < checks; i++) {
-            BlockPos candidate = candidates.get(i).getKey();
+        for (BlockPos candidate : candidates) {
+            if (WorkerSafetyHelper.isDirectlyUnderFeet(this, candidate)) {
+                continue;
+            }
+            if (task.isOre() && WorkerSafetyHelper.hasFallingBlockAbove(world, candidate)) {
+                blacklistedTargets.put(candidate, 600);
+                scanner.invalidate(candidate);
+                continue;
+            }
             if (task.isWood() && !isNaturalTree(world, candidate)) {
                 blacklistedTargets.put(candidate, 1200);
+                scanner.invalidate(candidate);
                 continue;
             }
             if (fallback == null) {
@@ -870,7 +1237,8 @@ public class WorkerEntity extends PathAwareEntity {
             if (dSq <= 16.0 && hasLineOfSight(world, candidate)) {
                 return candidate;
             }
-            if (this.getNavigation().findPathTo(candidate, 2) != null) {
+            // Prefer closer candidates right away; full safe A* handles pathing.
+            if (dSq <= 1024.0) {
                 return candidate;
             }
         }

@@ -90,7 +90,7 @@ public class ChatOrders {
         }
 
         boolean gatherVerb = containsAny(text,
-                "اجمع", "جمع", "جيب", "هات", "ابغى", "ابغي", "ابي", "اريد",
+                "اجمع", "جمع", "جيب", "جب", "هات", "ابغى", "ابغي", "ابي", "اريد",
                 "collect", "gather", "get me", "bring", "mine", "chop");
 
         // Generic wood/ore fallback via Minecraft & Common tags
