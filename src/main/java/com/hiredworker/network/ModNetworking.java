@@ -23,11 +23,13 @@ public class ModNetworking {
     }
 
     public static void sendOpenScreen(ServerPlayerEntity player, WorkerStationBlockEntity station) {
+        WorkerEntity active = station.getActiveWorker();
+        int taskId = active != null ? active.getTask().getId() : station.getSelectedTask().getId();
         OpenStationScreenPayload payload = new OpenStationScreenPayload(
                 station.getPos(),
                 station.isActive(),
                 station.getRemainingSeconds(),
-                station.getSelectedTask().getId(),
+                taskId,
                 station.getOwnerName(),
                 station.getStoredItemCount(),
                 WorkerStationBlockEntity.countDiamonds(player)

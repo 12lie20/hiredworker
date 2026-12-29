@@ -3,7 +3,7 @@
   "id": "hiredworker",
   "version": "${version}",
   "name": "Hired Worker",
-  "description": "Hire an NPC worker with diamonds (1 diamond = 1 minute) to gather birch wood, oak wood, or iron ore and return items to the station.",
+  "description": "Hire an NPC worker with diamonds (1 diamond = 1 minute) to gather woods and ores using Minecraft/Common tags, with natural tree checks, tree felling, vein mining, sapling replanting, and paused timer while waiting.",
   "authors": [
     "Custom Build"
   ],

@@ -26,7 +26,8 @@ public class WorkerStationScreen extends Screen {
     @Override
     public void tick() {
         super.tick();
-        if (data.active() && displayedRemainingSeconds > 0 && ++tickCounter >= 20) {
+        boolean paused = data.active() && data.taskId() == 3; // WorkerTask.NONE
+        if (data.active() && !paused && displayedRemainingSeconds > 0 && ++tickCounter >= 20) {
             tickCounter = 0;
             displayedRemainingSeconds--;
         }
@@ -98,11 +99,15 @@ public class WorkerStationScreen extends Screen {
         context.drawCenteredTextWithShadow(this.textRenderer, "Worker Station", centerX, topY, 0xFFFFFF);
 
         if (data.active()) {
+            boolean paused = data.taskId() == 3; // WorkerTask.NONE
             String timeLeft = displayedRemainingSeconds < 0
                     ? "--:--"
                     : String.format("%02d:%02d", displayedRemainingSeconds / 60, displayedRemainingSeconds % 60);
+            if (paused) {
+                timeLeft += " (Paused)";
+            }
             String status = "Status: Active (" + data.ownerName() + ") | Time Left: " + timeLeft;
-            context.drawCenteredTextWithShadow(this.textRenderer, status, centerX, topY + 18, 0x55FF55);
+            context.drawCenteredTextWithShadow(this.textRenderer, status, centerX, topY + 18, paused ? 0xFFFF55 : 0x55FF55);
         } else {
             String status = "Status: Idle | Your Diamonds: " + data.playerDiamonds();
             context.drawCenteredTextWithShadow(this.textRenderer, status, centerX, topY + 18, 0xFFFF55);

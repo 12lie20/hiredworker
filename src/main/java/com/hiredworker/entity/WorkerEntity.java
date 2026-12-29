@@ -5,9 +5,12 @@ import com.hiredworker.block.WorkerStationBlockEntity;
 import com.hiredworker.network.ModNetworking;
 import com.hiredworker.registry.ModItems;
 import com.hiredworker.registry.ModSounds;
+import com.hiredworker.worker.WorkerTags;
 import com.hiredworker.worker.WorkerTask;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
+import net.minecraft.block.Blocks;
+import net.minecraft.block.LeavesBlock;
 import net.minecraft.block.entity.BlockEntity;
 import net.minecraft.entity.EntityType;
 import net.minecraft.entity.EquipmentSlot;
@@ -19,8 +22,10 @@ import net.minecraft.entity.mob.PathAwareEntity;
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.inventory.Inventories;
 import net.minecraft.inventory.SimpleInventory;
+import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NbtCompound;
+import net.minecraft.registry.Registries;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.sound.SoundCategory;
@@ -41,6 +46,23 @@ import java.util.*;
 public class WorkerEntity extends PathAwareEntity {
     private static final int INVENTORY_SIZE = 18;
     private static final double WORK_SPEED = 1.30;
+    private static final int MAX_TREE_LOGS = 96;
+    private static final int MAX_ORE_VEIN = 64;
+    private static final int[][] NEIGHBORS_26 = buildNeighbors26();
+
+    private static int[][] buildNeighbors26() {
+        List<int[]> offsets = new ArrayList<>(26);
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    if (dx != 0 || dy != 0 || dz != 0) {
+                        offsets.add(new int[]{dx, dy, dz});
+                    }
+                }
+            }
+        }
+        return offsets.toArray(new int[0][]);
+    }
     /** Owner -> their active worker, so chat orders reach only their own. */
     private static final Map<UUID, WorkerEntity> BY_OWNER = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -149,6 +171,14 @@ public class WorkerEntity extends PathAwareEntity {
         return remainingTicks;
     }
 
+    public boolean isTimerPaused() {
+        return task == WorkerTask.NONE
+                && !returningHome
+                && !recallRequested
+                && !waitingToDeposit
+                && this.getBlockPos().getSquaredDistance(homePos) <= 16.0;
+    }
+
     public WorkerTask getTask() {
         return task;
     }
@@ -230,7 +260,8 @@ public class WorkerEntity extends PathAwareEntity {
         if (ownerUuid != null && BY_OWNER.get(ownerUuid) != this) {
             BY_OWNER.put(ownerUuid, this);
         }
-        if (remainingTicks > 0) {
+        boolean paused = isTimerPaused();
+        if (remainingTicks > 0 && !paused) {
             remainingTicks--;
         }
         if (boostTicks > 0) {
@@ -404,6 +435,16 @@ public class WorkerEntity extends PathAwareEntity {
         if (!task.matches(state)) {
             return true;
         }
+        if (task.isWood()) {
+            return harvestTree(world, pos);
+        }
+        if (task.isOre()) {
+            return harvestOreVein(world, pos);
+        }
+        return breakAndCollect(world, pos, state);
+    }
+
+    private boolean breakAndCollect(ServerWorld world, BlockPos pos, BlockState state) {
         ItemStack tool = new ItemStack(task.getTool());
         List<ItemStack> drops = Block.getDroppedStacks(state, world, pos, world.getBlockEntity(pos), this, tool);
         if (!canFitAll(drops)) {
@@ -420,6 +461,217 @@ public class WorkerEntity extends PathAwareEntity {
         world.playSound(null, pos, state.getSoundGroup().getBreakSound(), SoundCategory.BLOCKS, 1.0f, 1.0f);
         world.breakBlock(pos, false, this);
         return true;
+    }
+
+    /**
+     * Verifies a log is part of a natural tree by BFSing through connected
+     * logs and requiring at least one non-persistent leaf (or nether cap) block.
+     */
+    private boolean isNaturalTree(ServerWorld world, BlockPos startPos) {
+        BlockState startState = world.getBlockState(startPos);
+        if (!task.matches(startState)) {
+            return false;
+        }
+        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+        Set<BlockPos> visited = new HashSet<>();
+        queue.add(startPos.toImmutable());
+        visited.add(startPos.toImmutable());
+
+        while (!queue.isEmpty() && visited.size() <= MAX_TREE_LOGS) {
+            BlockPos current = queue.poll();
+            for (int[] off : NEIGHBORS_26) {
+                BlockPos next = current.add(off[0], off[1], off[2]);
+                if (visited.contains(next)) {
+                    continue;
+                }
+                if (!world.isChunkLoaded(next.getX() >> 4, next.getZ() >> 4)) {
+                    continue;
+                }
+                BlockState nextState = world.getBlockState(next);
+                if (isNaturalLeaf(nextState)) {
+                    return true;
+                }
+                if (visited.size() < MAX_TREE_LOGS && task.matches(nextState)) {
+                    visited.add(next);
+                    queue.add(next);
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean isNaturalLeaf(BlockState state) {
+        if (state.isIn(WorkerTags.LEAVES)) {
+            return !state.contains(LeavesBlock.PERSISTENT) || !state.get(LeavesBlock.PERSISTENT);
+        }
+        return state.isOf(Blocks.NETHER_WART_BLOCK)
+                || state.isOf(Blocks.WARPED_WART_BLOCK)
+                || state.isOf(Blocks.SHROOMLIGHT);
+    }
+
+    /**
+     * Fells an entire natural tree and automatically replants saplings
+     * at the trunk base positions resting on valid soil.
+     */
+    private boolean harvestTree(ServerWorld world, BlockPos startPos) {
+        if (!isNaturalTree(world, startPos)) {
+            WorkerLog.log("SKIP_STRUCTURE_LOG " + startPos.toShortString() + " (no natural leaves attached)");
+            blacklistedTargets.put(startPos.toImmutable(), 1200);
+            return true;
+        }
+
+        List<BlockPos> logs = collectConnected(world, startPos, MAX_TREE_LOGS,
+                (pos, state) -> task.matches(state));
+        if (logs.isEmpty()) {
+            return true;
+        }
+
+        // Record trunk base positions sitting on plantable soil before breaking.
+        Map<BlockPos, Block> replantSpots = new LinkedHashMap<>();
+        for (BlockPos logPos : logs) {
+            BlockPos below = logPos.down();
+            BlockState belowState = world.getBlockState(below);
+            if (isPlantableGround(belowState)) {
+                Block sapling = WorkerTask.getSaplingForLog(world.getBlockState(logPos));
+                if (sapling != null) {
+                    replantSpots.put(logPos, sapling);
+                }
+            }
+        }
+
+        // Break bottom-to-top so trunks come down cleanly.
+        logs.sort(Comparator.comparingInt(BlockPos::getY));
+        boolean allFit = true;
+        int broken = 0;
+        for (BlockPos logPos : logs) {
+            BlockState logState = world.getBlockState(logPos);
+            if (!task.matches(logState)) {
+                continue;
+            }
+            if (!breakAndCollect(world, logPos, logState)) {
+                allFit = false;
+                break;
+            }
+            broken++;
+        }
+
+        if (broken > 0 && !replantSpots.isEmpty()) {
+            replantSaplings(world, replantSpots);
+        }
+        WorkerLog.log("TREE_FELL start=" + startPos.toShortString() + " logs=" + broken + "/" + logs.size()
+                + " replants=" + replantSpots.size());
+        return allFit;
+    }
+
+    private boolean isPlantableGround(BlockState state) {
+        return state.isIn(WorkerTags.DIRT)
+                || state.isOf(Blocks.MUD)
+                || state.isOf(Blocks.MOSS_BLOCK)
+                || state.isOf(Blocks.CRIMSON_NYLIUM)
+                || state.isOf(Blocks.WARPED_NYLIUM);
+    }
+
+    private void replantSaplings(ServerWorld world, Map<BlockPos, Block> replantSpots) {
+        for (Map.Entry<BlockPos, Block> entry : replantSpots.entrySet()) {
+            BlockPos spot = entry.getKey();
+            Block sapling = entry.getValue();
+            if (!world.getBlockState(spot).isAir()) {
+                continue;
+            }
+            BlockState saplingState = sapling.getDefaultState();
+            if (!saplingState.canPlaceAt(world, spot)) {
+                continue;
+            }
+            // Prefer consuming a matching sapling from the worker's inventory.
+            consumeItem(sapling.asItem());
+            world.setBlockState(spot, saplingState, Block.NOTIFY_ALL);
+            world.playSound(null, spot, saplingState.getSoundGroup().getPlaceSound(), SoundCategory.BLOCKS, 0.8f, 1.0f);
+            WorkerLog.log("REPLANT " + spot.toShortString() + " sapling=" + Registries.BLOCK.getId(sapling));
+        }
+    }
+
+    private boolean consumeItem(Item item) {
+        if (item == null) {
+            return false;
+        }
+        for (int i = 0; i < inventory.size(); i++) {
+            ItemStack stack = inventory.getStack(i);
+            if (!stack.isEmpty() && stack.isOf(item)) {
+                stack.decrement(1);
+                if (stack.isEmpty()) {
+                    inventory.setStack(i, ItemStack.EMPTY);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Vein-mines an entire connected ore cluster matching the current task.
+     */
+    private boolean harvestOreVein(ServerWorld world, BlockPos startPos) {
+        BlockState startState = world.getBlockState(startPos);
+        String startFamily = oreFamilyKey(startState.getBlock());
+        List<BlockPos> vein = collectConnected(world, startPos, MAX_ORE_VEIN, (pos, state) -> {
+            if (!task.matches(state)) {
+                return false;
+            }
+            if (task == WorkerTask.ANY_ORE) {
+                return oreFamilyKey(state.getBlock()).equals(startFamily);
+            }
+            return true;
+        });
+
+        boolean allFit = true;
+        int broken = 0;
+        for (BlockPos orePos : vein) {
+            BlockState oreState = world.getBlockState(orePos);
+            if (!task.matches(oreState)) {
+                continue;
+            }
+            if (!breakAndCollect(world, orePos, oreState)) {
+                allFit = false;
+                break;
+            }
+            broken++;
+        }
+        WorkerLog.log("ORE_VEIN start=" + startPos.toShortString() + " blocks=" + broken + "/" + vein.size());
+        return allFit;
+    }
+
+    private static String oreFamilyKey(Block block) {
+        String id = Registries.BLOCK.getId(block).toString();
+        return id.replace("deepslate_", "");
+    }
+
+    private List<BlockPos> collectConnected(ServerWorld world, BlockPos startPos, int limit,
+                                            java.util.function.BiPredicate<BlockPos, BlockState> predicate) {
+        List<BlockPos> result = new ArrayList<>();
+        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+        Set<BlockPos> visited = new HashSet<>();
+        BlockPos start = startPos.toImmutable();
+        queue.add(start);
+        visited.add(start);
+
+        while (!queue.isEmpty() && result.size() < limit) {
+            BlockPos current = queue.poll();
+            if (!world.isChunkLoaded(current.getX() >> 4, current.getZ() >> 4)) {
+                continue;
+            }
+            BlockState state = world.getBlockState(current);
+            if (!predicate.test(current, state)) {
+                continue;
+            }
+            result.add(current);
+            for (int[] off : NEIGHBORS_26) {
+                BlockPos next = current.add(off[0], off[1], off[2]);
+                if (visited.size() < limit * 2 && visited.add(next)) {
+                    queue.add(next);
+                }
+            }
+        }
+        return result;
     }
 
     private boolean canFitAll(List<ItemStack> drops) {
@@ -501,7 +753,11 @@ public class WorkerEntity extends PathAwareEntity {
                 setTask(WorkerTask.NONE);
                 returningHome = false;
                 stuckTicks = 0;
-                notifyOwner(world, "فرّغت الأغراض بالمحطة. اكتب لي بالشات وش أجمع لك بعدها، مثال: جمع لي 20 خشب بلوط");
+                BlockEntity stationBe = world.getBlockEntity(homePos);
+                if (stationBe instanceof WorkerStationBlockEntity stationEntity) {
+                    stationEntity.setSelectedTask(WorkerTask.NONE);
+                }
+                notifyOwner(world, "فرّغت الأغراض بالمحطة ووقفت العداد مؤقتاً. اكتب لي بالشات وش أجمع لك بعدها، مثال: جمع لي 20 خشب أو 10 حديد");
                 updateNameTag();
             } else {
                 returningHome = false;
@@ -598,10 +854,18 @@ public class WorkerEntity extends PathAwareEntity {
             return null;
         }
         candidates.sort(Map.Entry.comparingByValue());
-        // Prefer the best candidate the worker can actually path to.
-        int checks = Math.min(12, candidates.size());
+        // Prefer the best candidate that is a natural tree (for wood) and reachable.
+        BlockPos fallback = null;
+        int checks = Math.min(24, candidates.size());
         for (int i = 0; i < checks; i++) {
             BlockPos candidate = candidates.get(i).getKey();
+            if (task.isWood() && !isNaturalTree(world, candidate)) {
+                blacklistedTargets.put(candidate, 1200);
+                continue;
+            }
+            if (fallback == null) {
+                fallback = candidate;
+            }
             double dSq = this.squaredDistanceTo(Vec3d.ofCenter(candidate));
             if (dSq <= 16.0 && hasLineOfSight(world, candidate)) {
                 return candidate;
@@ -610,7 +874,7 @@ public class WorkerEntity extends PathAwareEntity {
                 return candidate;
             }
         }
-        return candidates.get(0).getKey();
+        return fallback;
     }
 
     /** A target buried inside solid blocks is not reachable without
@@ -639,13 +903,15 @@ public class WorkerEntity extends PathAwareEntity {
         int totalSec = Math.max(0, remainingTicks / 20);
         int min = totalSec / 60;
         int sec = totalSec % 60;
+        boolean paused = isTimerPaused();
         String stateLabel = waitingToDeposit ? "Station Full" : returningHome ? "Returning" : task.getDisplayName();
         String progress = targetCount > 0 && task != WorkerTask.NONE
                 ? " " + collectedCount + "/" + targetCount : "";
         if (boostTicks > 0) {
             progress += " FAST";
         }
-        String label = String.format("Worker [%s%s] %02d:%02d", stateLabel, progress, min, sec);
+        String pausedSuffix = paused ? " PAUSED" : "";
+        String label = String.format("Worker [%s%s] %02d:%02d%s", stateLabel, progress, min, sec, pausedSuffix);
         this.setCustomName(Text.literal(label));
     }
 
